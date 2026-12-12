@@ -22,6 +22,7 @@ struct Sha1 {
 }
 
 fn sha1_block(st: Sha1&, blk: const u8[:]) {
+    if blk.len < 64 { return; }
     var w: u32[80] = [0; 80];
     for i in 16 {
         let j = i * 4;
@@ -128,6 +129,15 @@ fn ws_encode_frame(opcode: u8, payload: const u8[:], out: u8[>..]&) {
         }
     }
     out.append(payload);
+}
+
+fn ws_encode_pong(payload: const u8[:], out: u8[>..]&) {
+    ws_encode_frame(WS_OP_PONG, payload, out);
+}
+
+fn ws_encode_close(code: i32, out: u8[>..]&) {
+    var pay: u8[2] = [((code >> 8) & 0xFF) as! u8, (code & 0xFF) as! u8];
+    ws_encode_frame(WS_OP_CLOSE, pay[..], out);
 }
 
 // Decode one WebSocket frame (supports masked client frames & unmasked server frames).
@@ -261,7 +271,7 @@ fn redis_publish(rc: const RedisClient&, channel: const u8[:], payload: const u8
 }
 
 // ---------------------------------------------------------------------------
-// WakeHub — Content-Free Agent Wake & UI Live Event Ring Buffer + Fan-Out
+// WakeHub — Fixed-Capacity Circular Ring Buffer + O(1) Cursor Jump + Coalesced SSE
 // ---------------------------------------------------------------------------
 
 struct WakeEvent {
@@ -269,35 +279,32 @@ struct WakeEvent {
     channel: u8[..127] = "",
     event_name: u8[..63] = "message",
     created_at_ms: i64 = 0,
-    data_off: i64 = 0,
-    data_len: i64 = 0,
+    data: u8[..511] = "",
 }
 
 root struct WakeHub {
     next_seq: i64 = 1,
     max_history: i64 = 512,
     events: WakeEvent[>..<] = [],
-    arena: u8[>..] = [],
 }
 
 fn hub_publish(hub: WakeHub&, channel: const u8[:], event_name: const u8[:], data_json: const u8[:]) -> i64 {
-    if hub.events.len >= hub.max_history {
-        // Compact ring when full so long-running daemons bound memory cleanly
-        hub.events.clear();
-        hub.arena.clear();
-    }
+    let cap = if hub.max_history > 0 { hub.max_history } else { 512 };
     let seq = hub.next_seq;
     hub.next_seq += 1;
-    let off = hub.arena.len;
-    hub.arena.append(data_json);
-    hub.events.push(WakeEvent {
+    let ev = WakeEvent {
         seq: seq,
         channel: kboot_ddd::clip(channel, 127),
         event_name: kboot_ddd::clip(event_name, 63),
         created_at_ms: kboot_ddd::now_ms(),
-        data_off: off,
-        data_len: data_json.len,
-    });
+        data: kboot_ddd::clip(data_json, 511),
+    };
+    let slot = (seq - 1) % cap;
+    if hub.events.len < cap {
+        hub.events.push(ev);
+    } else {
+        hub.events[slot] = ev;
+    }
     return seq;
 }
 
@@ -322,19 +329,49 @@ fn hub_publish_ui_wake(hub: WakeHub&, workspace_id: const u8[:], topic: const u8
 }
 
 // Flush any events for `channel` strictly after `cursor_seq` over an open SSE socket.
-// Advances `cursor_seq` and returns number of frames written (-1 on socket write error).
+// Uses O(1) ring jump + single coalesced write syscall. Advances `cursor_seq` on success.
 fn hub_flush_sse(hub: const WakeHub&, channel: const u8[:], cursor_seq: i64&, sock: i64) -> i64 {
+    if hub.events.len == 0 || cursor_seq >= hub.next_seq - 1 { return 0; }
+    let cap = if hub.max_history > 0 { hub.max_history } else { 512 };
+    let oldest = if hub.next_seq - 1 > cap { hub.next_seq - cap } else { 1 };
+    let start_seq = if cursor_seq + 1 > oldest { cursor_seq + 1 } else { oldest };
+
+    var batch: u8[>..] = [];
     var sent: i64 = 0;
-    for i in hub.events.len {
-        let e = hub.events[i];
-        if e.seq > cursor_seq && e.channel[..] == channel {
-            let data = hub.arena[e.data_off..e.data_off + e.data_len];
-            if !kboot_http::sse_send(sock, e.event_name[..], data) {
-                return -1;
+    var last_seq = cursor_seq;
+    var s = start_seq;
+    while s < hub.next_seq {
+        let slot = (s - 1) % cap;
+        if slot < hub.events.len {
+            let e = hub.events[slot];
+            if e.seq == s && e.channel[..] == channel {
+                format(batch, "id: ", e.seq, "\n");
+                if e.event_name.len > 0 {
+                    format(batch, "event: ", e.event_name[..], "\n");
+                }
+                let data = e.data[..];
+                var pos: i64 = 0;
+                while pos <= data.len {
+                    let nl = find(data[pos..], "\n");
+                    let end = if nl < 0 { data.len } else { pos + nl };
+                    format(batch, "data: ", data[pos..end], "\n");
+                    if nl < 0 { break; }
+                    pos = end + 1;
+                }
+                batch.push('\n');
+                last_seq = e.seq;
+                sent += 1;
             }
-            cursor_seq = e.seq;
-            sent += 1;
         }
+        s += 1;
     }
+    if sent == 0 {
+        cursor_seq = hub.next_seq - 1;
+        return 0;
+    }
+    if !net::write_all(sock, batch[..]) {
+        return -1;
+    }
+    cursor_seq = last_seq;
     return sent;
 }
