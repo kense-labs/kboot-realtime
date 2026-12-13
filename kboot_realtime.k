@@ -415,7 +415,7 @@ root struct WakeHub {
     events: WakeEvent[>..<] = [],
 }
 
-fn hub_publish(hub: WakeHub&, channel: const u8[:], event_name: const u8[:], data_json: const u8[:]) -> i64 {
+fn hub_publish_at(hub: WakeHub&, channel: const u8[:], event_name: const u8[:], data_json: const u8[:], now_ms: i64) -> i64 {
     let cap = if hub.max_history > 0 { hub.max_history } else { 512 };
     let seq = hub.next_seq;
     hub.next_seq += 1;
@@ -425,18 +425,22 @@ fn hub_publish(hub: WakeHub&, channel: const u8[:], event_name: const u8[:], dat
         hub.events[slot].seq = seq;
         hub.events[slot].channel = kboot_ddd::clip(channel, 127);
         hub.events[slot].event_name = kboot_ddd::clip(event_name, 63);
-        hub.events[slot].created_at_ms = kboot_ddd::now_ms();
+        hub.events[slot].created_at_ms = now_ms;
         hub.events[slot].data = kboot_ddd::clip(data_json, 511);
     } else {
         hub.events.push(WakeEvent {
             seq: seq,
             channel: kboot_ddd::clip(channel, 127),
             event_name: kboot_ddd::clip(event_name, 63),
-            created_at_ms: kboot_ddd::now_ms(),
+            created_at_ms: now_ms,
             data: kboot_ddd::clip(data_json, 511),
         });
     }
     return seq;
+}
+
+fn hub_publish(hub: WakeHub&, channel: const u8[:], event_name: const u8[:], data_json: const u8[:]) -> i64 {
+    return hub_publish_at(hub, channel, event_name, data_json, kboot_ddd::now_ms());
 }
 
 fn hub_publish_agent_wake(hub: WakeHub&, workspace_id: const u8[:], kind: const u8[:]) -> i64 {
