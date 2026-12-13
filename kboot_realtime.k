@@ -512,7 +512,7 @@ fn hub_flush_sse(hub: const WakeHub&, channel: const u8[:], cursor_seq: i64&, so
 }
 
 // ---------------------------------------------------------------------------
-// Live RFC 6455 WebSocket Room Broadcast Hub (`WsHub` — Laravel Reverb style)
+// Live RFC 6455 WebSocket Room Broadcast Hub (`WsHub`)
 // ---------------------------------------------------------------------------
 
 struct WsSubscriber {
