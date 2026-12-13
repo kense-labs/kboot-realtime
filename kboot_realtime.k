@@ -502,3 +502,72 @@ fn hub_flush_sse(hub: const WakeHub&, channel: const u8[:], cursor_seq: i64&, so
     cursor_seq = last_seq;
     return sent;
 }
+
+// ---------------------------------------------------------------------------
+// Live RFC 6455 WebSocket Room Broadcast Hub (`WsHub` — Laravel Reverb style)
+// ---------------------------------------------------------------------------
+
+struct WsSubscriber {
+    room: u8[..127] = "",
+    client_id: u8[..63] = "",
+    sock: i64 = -1,
+}
+
+root struct WsHub {
+    subs: WsSubscriber[>..<] = [],
+}
+
+fn ws_hub_subscribe(hub: WsHub&, room: const u8[:], client_id: const u8[:], sock: i64) {
+    let r = kboot_ddd::clip(room, 127);
+    let cid = kboot_ddd::clip(client_id, 63);
+    for i in hub.subs.len {
+        if hub.subs[i].sock == sock && hub.subs[i].room[..] == r {
+            hub.subs[i].client_id = cid;
+            return;
+        }
+    }
+    hub.subs.push(WsSubscriber { room: r, client_id: cid, sock: sock });
+}
+
+fn ws_hub_unsubscribe(hub: WsHub&, sock: i64) -> i64 {
+    var removed: i64 = 0;
+    var i: i64 = 0;
+    while i < hub.subs.len {
+        if hub.subs[i].sock == sock {
+            swap_remove(hub.subs, i);
+            removed += 1;
+        } else {
+            i += 1;
+        }
+    }
+    return removed;
+}
+
+fn ws_hub_room_count(hub: const WsHub&, room: const u8[:]) -> i64 {
+    var n: i64 = 0;
+    for i in hub.subs.len {
+        if hub.subs[i].room[..] == room { n += 1; }
+    }
+    return n;
+}
+
+// Broadcast a text frame to every subscriber in `room`. Automatically prunes broken sockets.
+fn ws_hub_broadcast_text(hub: WsHub&, room: const u8[:], payload: const u8[:]) -> i64 {
+    var frame: u8[>..] = [];
+    ws_encode_frame(WS_OP_TEXT, payload, frame);
+    var sent: i64 = 0;
+    var i: i64 = 0;
+    while i < hub.subs.len {
+        if hub.subs[i].room[..] == room {
+            if hub.subs[i].sock > 0 && net::write_all(hub.subs[i].sock, frame[..]) {
+                sent += 1;
+                i += 1;
+            } else {
+                swap_remove(hub.subs, i);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    return sent;
+}
