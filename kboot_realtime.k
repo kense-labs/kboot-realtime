@@ -419,18 +419,22 @@ fn hub_publish(hub: WakeHub&, channel: const u8[:], event_name: const u8[:], dat
     let cap = if hub.max_history > 0 { hub.max_history } else { 512 };
     let seq = hub.next_seq;
     hub.next_seq += 1;
-    let ev = WakeEvent {
-        seq: seq,
-        channel: kboot_ddd::clip(channel, 127),
-        event_name: kboot_ddd::clip(event_name, 63),
-        created_at_ms: kboot_ddd::now_ms(),
-        data: kboot_ddd::clip(data_json, 511),
-    };
-    let slot = (seq - 1) % cap;
-    if hub.events.len < cap {
-        hub.events.push(ev);
+    let slot = if (cap & (cap - 1)) == 0 { (seq - 1) & (cap - 1) } else { (seq - 1) % cap };
+    if hub.events.len >= cap {
+        // Steady-state in-place write avoids zero-initializing & copying a 720-byte temporary WakeEvent
+        hub.events[slot].seq = seq;
+        hub.events[slot].channel = kboot_ddd::clip(channel, 127);
+        hub.events[slot].event_name = kboot_ddd::clip(event_name, 63);
+        hub.events[slot].created_at_ms = kboot_ddd::now_ms();
+        hub.events[slot].data = kboot_ddd::clip(data_json, 511);
     } else {
-        hub.events[slot] = ev;
+        hub.events.push(WakeEvent {
+            seq: seq,
+            channel: kboot_ddd::clip(channel, 127),
+            event_name: kboot_ddd::clip(event_name, 63),
+            created_at_ms: kboot_ddd::now_ms(),
+            data: kboot_ddd::clip(data_json, 511),
+        });
     }
     return seq;
 }
