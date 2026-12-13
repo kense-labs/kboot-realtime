@@ -1,10 +1,13 @@
 KLOCK	1
-project	kboot_realtime	.	0.3.0	370b12c5ccbbf6225309c1d9d0646ca023a6a925d400ce30de6f8064aa0456b9
-path	kboot_ddd	../kboot-ddd	0.3.0		00982224f5c4004ac1f7ac400115747ed08a1cedae4e8432f74a9a27f6e3a009	
-path	kboot_http	../kboot-http	0.3.0		46822843ed9f2426ade2ed9eddd5aff247ebcc860bc4baf172ac9b2131b6f222	
-path	kboot_config	../kboot-config	0.3.0		52aa6c0ff899e8d8b67e971ce7375faea04cdfad46fc719fcd61d2e81791a26b	
+project	kboot_realtime	.	0.4.0	42b7728d978570f575210f98347eadb7c36c05bf5fc640729dcae69e1077e0fb
+path	kboot_ddd	../kboot-ddd	0.4.0		6d82939cda8ef932282e097c0ba823d37c579578c8eed2cd1e3f72c053800a98	
+path	kboot_http	../kboot-http	0.4.0		4c189c930e718987815698ae432efb5c89bfea164cba71c6f0da9b6765fdcc96	
+path	kboot_config	../kboot-config	0.4.0		4ae9dca41adf0023cf4538ed208588d837fe17ecd1c495271aac533ecca0cc53	
+path	kboot_validation	../kboot-validation	0.4.0		ec52892a26e4601b364ddca395c1f5af81798ce2ca6c97d9abb15788f93350ed	
 edge	0	1	run	
 edge	0	2	run	
 edge	2	1	run	
 edge	2	3	run	
-checksum	e8f278be18c152c2ff56e075eebe3f8f7b9d47b52cda976bae758896da2467bc
+edge	2	4	run	
+edge	4	1	run	
+checksum	b7a4a9e23efef5ad430bdc397ffaa3b4fb3c233b856a0488261c2047236456da
