@@ -140,6 +140,133 @@ fn ws_encode_close(code: i32, out: u8[>..]&) {
     ws_encode_frame(WS_OP_CLOSE, pay[..], out);
 }
 
+// Perform live HTTP -> RFC 6455 WebSocket upgrade over `req.sock`.
+fn ws_upgrade_request(req: const kboot_http::Request&, resp: kboot_http::Response&) -> bool {
+    let key = trim(kboot_http::req_header(req, "Sec-WebSocket-Key"));
+    if key.len == 0 || req.sock <= 0 { return false; }
+    var hs: u8[>..] = [];
+    ws_upgrade_response(key, hs);
+    if !net::write_all(req.sock, hs[..]) { return false; }
+    resp.streamed = true;
+    resp.handled = true;
+    return true;
+}
+
+fn ws_send_text(sock: i64, text: const u8[:]) -> bool {
+    var frame: u8[>..] = [];
+    ws_encode_frame(WS_OP_TEXT, text, frame);
+    return net::write_all(sock, frame[..]);
+}
+
+// Read one complete WebSocket frame from `sock` using persistent `buf`, auto-replying PONG on PING.
+// Returns opcode (>0) on text/binary frame, 8 on close, 0 on EOF/error.
+fn ws_recv_frame(sock: i64, buf: u8[>..]&, payload_out: u8[>..]&) -> u8 {
+    loop {
+        var op: u8 = 0;
+        payload_out.clear();
+        let consumed = ws_decode_frame(buf[..], op, payload_out);
+        if consumed > 0 {
+            // Shift remaining buffered bytes forward
+            let rem = buf.len - consumed;
+            for i in rem { buf[i] = buf[consumed + i]; }
+            buf.resize(rem);
+            if op == WS_OP_PING {
+                var pong: u8[>..] = [];
+                ws_encode_pong(payload_out[..], pong);
+                let _ = net::write_all(sock, pong[..]);
+                continue;
+            }
+            return op;
+        }
+        let n = net::read(sock, buf, 8192);
+        if n <= 0 { return 0; }
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Channel Presence Registry (Online Members with Heartbeat TTL Eviction)
+// ---------------------------------------------------------------------------
+
+struct PresenceMember {
+    channel: u8[..127] = "",
+    member_id: u8[..63] = "",
+    meta_json: u8[..255] = "{}",
+    last_seen_ms: i64 = 0,
+}
+
+root struct PresenceRegistry {
+    members: PresenceMember[>..<] = [],
+}
+
+fn presence_heartbeat(reg: PresenceRegistry&, channel: const u8[:], member_id: const u8[:],
+                      meta_json: const u8[:], now_ms: i64) {
+    let ch = kboot_ddd::clip(channel, 127);
+    let mid = kboot_ddd::clip(member_id, 63);
+    for i in reg.members.len {
+        if reg.members[i].channel[..] == ch && reg.members[i].member_id[..] == mid {
+            reg.members[i].last_seen_ms = now_ms;
+            if meta_json.len > 0 { reg.members[i].meta_json = kboot_ddd::clip(meta_json, 255); }
+            return;
+        }
+    }
+    reg.members.push(PresenceMember {
+        channel: ch,
+        member_id: mid,
+        meta_json: if meta_json.len > 0 { kboot_ddd::clip(meta_json, 255) } else { "{}" },
+        last_seen_ms: now_ms,
+    });
+}
+
+fn presence_leave(reg: PresenceRegistry&, channel: const u8[:], member_id: const u8[:]) -> bool {
+    for i in reg.members.len {
+        if reg.members[i].channel[..] == channel && reg.members[i].member_id[..] == member_id {
+            let last = reg.members.len - 1;
+            if i != last { reg.members[i] = reg.members[last]; }
+            reg.members.resize(last);
+            return true;
+        }
+    }
+    return false;
+}
+
+fn presence_prune_expired(reg: PresenceRegistry&, ttl_ms: i64, now_ms: i64) -> i64 {
+    var removed: i64 = 0;
+    var i: i64 = 0;
+    while i < reg.members.len {
+        if now_ms - reg.members[i].last_seen_ms > ttl_ms {
+            let last = reg.members.len - 1;
+            if i != last { reg.members[i] = reg.members[last]; }
+            reg.members.resize(last);
+            removed += 1;
+        } else {
+            i += 1;
+        }
+    }
+    return removed;
+}
+
+fn presence_list_json(reg: const PresenceRegistry&, channel: const u8[:], out: u8[>..]&) -> i64 {
+    out.push('[');
+    var count: i64 = 0;
+    for i in reg.members.len {
+        let m = reg.members[i];
+        if m.channel[..] == channel {
+            if count > 0 { out.push(','); }
+            out.append("{\"id\":");
+            json::format_string(out, m.member_id[..]);
+            out.append(",\"last_seen_ms\":");
+            json::format_int(out, m.last_seen_ms);
+            out.append(",\"meta\":");
+            out.append(m.meta_json[..]);
+            out.push('}');
+            count += 1;
+        }
+    }
+    out.push(']');
+    return count;
+}
+
 // Decode one WebSocket frame (supports masked client frames & unmasked server frames).
 // Returns bytes consumed (>0), 0 if incomplete, -1 if malformed.
 fn ws_decode_frame(raw: const u8[:], opcode_out: u8&, payload_out: u8[>..]&) -> i64 {
