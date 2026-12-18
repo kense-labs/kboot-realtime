@@ -5,7 +5,7 @@ package {
     description = "Pure-K Redis RESP client (GET/SET/DEL/PUBLISH/PSUBSCRIBE), in-process + Redis WakeHub SSE/PubSub fan-out, and RFC 6455 WebSocket handshake & framing."
     edition = "2026"
 }
-toolchain { version = ">=0.4.0" }
+toolchain { version = ">=0.8.3" }
 dependencies {
     kboot_ddd = { path = "../kboot-ddd" }
     kboot_http = { path = "../kboot-http" }
