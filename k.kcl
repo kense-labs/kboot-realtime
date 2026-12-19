@@ -7,8 +7,8 @@ package {
 }
 toolchain { version = ">=0.8.3" }
 dependencies {
-    kboot_ddd = { path = "../kboot-ddd" }
-    kboot_http = { path = "../kboot-http" }
+    kboot_ddd = { git = "kense-labs/kboot-ddd" ref = "main" }
+    kboot_http = { git = "kense-labs/kboot-http" ref = "main" }
 }
 dev_dependencies {}
 build { entry = "kboot_realtime.k" output = "build" }
