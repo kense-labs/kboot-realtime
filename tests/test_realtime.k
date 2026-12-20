@@ -429,5 +429,21 @@ fn main() {
     assert(ep2 == 2);
     assert(kboot_realtime::layered_cache_get(lc, rc_off, "k:orgA:p3", 5000, 1100, cval) == kboot_realtime::CACHE_MISS);
 
+    // SingleFlight cache-aside loader: executes loader once on miss, then serves L1 without re-loading
+    var sf_loads: i64 = 0;
+    var sf_hk: i32 = 0;
+    assert(kboot_realtime::layered_cache_get_or_load(lc, rc_off, "k:hot", 60, 2000, cval, sf_hk) { out =>
+        sf_loads += 1;
+        out.append("computed-v1");
+        true
+    });
+    assert(sf_loads == 1 && sf_hk == kboot_realtime::CACHE_MISS && cval[..] == "computed-v1");
+    assert(kboot_realtime::layered_cache_get_or_load(lc, rc_off, "k:hot", 60, 2100, cval, sf_hk) { out =>
+        sf_loads += 1;
+        out.append("should-not-run");
+        true
+    });
+    assert(sf_loads == 1 && sf_hk == kboot_realtime::CACHE_HIT_L1 && cval[..] == "computed-v1");
+
     print("kboot_realtime tests passed");
 }

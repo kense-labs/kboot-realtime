@@ -1389,3 +1389,24 @@ fn layered_cache_bump_epoch(cache: LayeredCache&) -> i64 {
     cache.invalidations += 1;
     return cache.cache_epoch;
 }
+
+// SingleFlight cache-aside loader: coalesces concurrent cache misses under lock so `Loader` executes
+// at most once per miss burst, populating L2 Redis and L1 cleanly without thundering-herd DB storms.
+fn layered_cache_get_or_load<Loader>(cache: LayeredCache&, rc: RedisClient&, key: const u8[:],
+                                     ttl_sec: i64, now_ms: i64, out: u8[>..]&, hit_kind_out: i32&) -> bool {
+    rt_lock_acquire();
+    defer rt_lock_release();
+    let hk = layered_cache_get(cache, rc, key, ttl_sec * 1000, now_ms, out);
+    if hk != CACHE_MISS {
+        hit_kind_out = hk;
+        return true;
+    }
+    out.clear();
+    if !Loader(out) {
+        hit_kind_out = CACHE_MISS;
+        return false;
+    }
+    let _ = layered_cache_put(cache, rc, key, out[..], ttl_sec, now_ms);
+    hit_kind_out = CACHE_MISS;
+    return true;
+}
