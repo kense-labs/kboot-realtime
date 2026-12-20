@@ -1410,3 +1410,43 @@ fn layered_cache_get_or_load<Loader>(cache: LayeredCache&, rc: RedisClient&, key
     hit_kind_out = CACHE_MISS;
     return true;
 }
+
+// ---------------------------------------------------------------------------
+// P3: Bidirectional WebSocket Tunnel Proxy (KStack PTY Terminal & KChat)
+// Supports instant atomic kill-switch (`stop_flag_ptr != 0`) on policy revocation.
+// ---------------------------------------------------------------------------
+
+// Relay one WebSocket frame from `src_sock` to `dst_sock`, re-encoding with `mask_out` as required by RFC 6455.
+// Returns 1=relayed, 0=clean close/EOF/stopped, -1=protocol/IO error.
+fn ws_tunnel_relay_frame(src_sock: i64, src_buf: u8[>..]&, dst_sock: i64,
+                         expect_masked: bool, mask_out: bool,
+                         stop_flag_ptr: u64, bytes_out: i64&) -> i32 {
+    if stop_flag_ptr != 0 && ffi::atomic_load_i64(stop_flag_ptr) != 0 { return 0; }
+    var pay: u8[>..] = [];
+    let op = ws_recv_frame_ex(src_sock, src_buf, expect_masked, pay);
+    if stop_flag_ptr != 0 && ffi::atomic_load_i64(stop_flag_ptr) != 0 { return 0; }
+    if op == 0 || op == WS_OP_CLOSE { return 0; }
+    if op < 0 { return -1; }
+    var wire: u8[>..] = [];
+    if mask_out {
+        var mk: u8[4] = [0x37, 0xfa, 0x21, 0x3d];
+        let _ = random_bytes(mk[..]);
+        wire.push(0x80 | op);
+        if pay.len <= 125 {
+            wire.push((0x80 | (pay.len as! u8)));
+        } else if pay.len <= 65535 {
+            wire.push(0x80 | 126);
+            wire.push(((pay.len >> 8) & 0xff) as! u8);
+            wire.push((pay.len & 0xff) as! u8);
+        } else {
+            return -1;
+        }
+        wire.append(mk[..]);
+        for i in pay.len { wire.push(pay[i] ^ mk[i & 3]); }
+    } else {
+        ws_encode_frame(op, pay[..], wire);
+    }
+    if !net::write_all(dst_sock, wire[..]) { return -1; }
+    bytes_out += pay.len;
+    return 1;
+}
