@@ -1215,3 +1215,177 @@ fn room_count(hub: const WsHub&, room: const u8[:]) -> i64 {
 fn broadcast_text(hub: WsHub&, room: const u8[:], payload: const u8[:]) -> i64 {
     return ws_hub_broadcast_text(hub, room, payload);
 }
+
+// ---------------------------------------------------------------------------
+// Kense OS Tenant-Scoped WebSocket Room Isolation & Instant Actor Revocation
+// ---------------------------------------------------------------------------
+
+// Build a canonical tenant-isolated room key (`t:<org>:<project>:<channel>`) preventing cross-org collisions.
+fn ws_tenant_room_key(org_id: const u8[:], project_id: const u8[:], channel: const u8[:], out: u8[>..]&) -> bool {
+    if !kboot_ddd::tenant_id_valid(org_id) || !kboot_ddd::tenant_id_valid(project_id) || channel.len == 0 {
+        return false;
+    }
+    out.append("t:");
+    out.append(org_id);
+    out.push(':');
+    out.append(project_id);
+    out.push(':');
+    out.append(channel);
+    return true;
+}
+
+// Immediately revoke and fenced-close every live WebSocket subscription held by `actor_id`
+// inside `(org_id, project_id)` (fulfills STK-20 & M1 instant member revocation).
+fn ws_hub_revoke_tenant_actor(hub: WsHub&, org_id: const u8[:], project_id: const u8[:],
+                              actor_id: const u8[:]) -> i64 {
+    if !kboot_ddd::tenant_id_valid(org_id) || !kboot_ddd::tenant_id_valid(project_id) || actor_id.len == 0 {
+        return 0;
+    }
+    var prefix: u8[>..] = [];
+    prefix.append("t:");
+    prefix.append(org_id);
+    prefix.push(':');
+    prefix.append(project_id);
+    prefix.push(':');
+
+    var target_socks: i64[>..<] = [];
+    var target_gens: i64[>..<] = [];
+    rt_lock_acquire();
+    for i in hub.subs.len {
+        if starts_with(hub.subs[i].room[..], prefix[..]) && hub.subs[i].client_id[..] == actor_id {
+            target_socks.push(hub.subs[i].sock);
+            target_gens.push(hub.subs[i].conn_gen);
+        }
+    }
+    rt_lock_release();
+
+    var closed: i64 = 0;
+    for i in target_socks.len {
+        if ws_hub_close_client_fenced(hub, target_socks[i], target_gens[i]) {
+            closed += 1;
+        }
+    }
+    return closed;
+}
+
+// ---------------------------------------------------------------------------
+// Kense OS Multi-Level L1 (In-Memory) + L2 (Redis RESP2) LayeredCache
+// with Epoch-Fenced Revocation Invalidation (verified by LayeredCacheInvalidation.tla)
+// ---------------------------------------------------------------------------
+
+const CACHE_MISS: i32 = 0;
+const CACHE_HIT_L1: i32 = 1;
+const CACHE_HIT_L2: i32 = 2;
+
+struct L1CacheEntry {
+    key: u8[..127] = "",
+    val: u8[..511] = "",
+    epoch: i64 = 0,
+    expires_at_ms: i64 = 0,
+    occupied: bool = false,
+}
+
+struct LayeredCache {
+    entries: L1CacheEntry[64] = [L1CacheEntry { .. }; 64],
+    cache_epoch: i64 = 1,
+    l1_hits: i64 = 0,
+    l2_hits: i64 = 0,
+    misses: i64 = 0,
+    invalidations: i64 = 0,
+}
+
+fn l1_slot_index(key: const u8[:]) -> i64 {
+    return (hash(key) & 63) as i64;
+}
+
+fn layered_cache_put_l1(cache: LayeredCache&, key: const u8[:], val: const u8[:], ttl_ms: i64, now_ms: i64) {
+    if key.len == 0 || key.len > 127 || val.len > 511 || ttl_ms <= 0 { return; }
+    let idx = l1_slot_index(key);
+    cache.entries[idx] = L1CacheEntry {
+        key: kboot_ddd::clip(key, 127),
+        val: kboot_ddd::clip(val, 511),
+        epoch: cache.cache_epoch,
+        expires_at_ms: now_ms + ttl_ms,
+        occupied: true,
+    };
+}
+
+// Write to L2 Redis (if connected) and populate L1 tagged with the current `cache_epoch`.
+fn layered_cache_put(cache: LayeredCache&, rc: RedisClient&, key: const u8[:],
+                     val: const u8[:], ttl_sec: i64, now_ms: i64) -> bool {
+    if key.len == 0 || key.len > 127 || val.len > 511 || ttl_sec <= 0 { return false; }
+    if rc.connected {
+        var cmd: u8[>..] = [];
+        resp_cmd_set_px(key, val, ttl_sec * 1000, cmd);
+        var rep: u8[>..] = [];
+        if redis_exec(rc, cmd[..], rep) < 0 { return false; }
+    }
+    layered_cache_put_l1(cache, key, val, ttl_sec * 1000, now_ms);
+    return true;
+}
+
+// Read from L1 (only if epoch == cache_epoch and unexpired), falling back to L2 Redis and backfilling L1.
+fn layered_cache_get(cache: LayeredCache&, rc: RedisClient&, key: const u8[:],
+                     ttl_ms_on_fill: i64, now_ms: i64, out: u8[>..]&) -> i32 {
+    if key.len == 0 || key.len > 127 { return CACHE_MISS; }
+    let idx = l1_slot_index(key);
+    if cache.entries[idx].occupied &&
+       cache.entries[idx].key[..] == key &&
+       cache.entries[idx].epoch == cache.cache_epoch &&
+       cache.entries[idx].expires_at_ms > now_ms {
+        out.clear();
+        out.append(cache.entries[idx].val[..]);
+        cache.l1_hits += 1;
+        return CACHE_HIT_L1;
+    }
+    // Evict stale/expired L1 slot
+    if cache.entries[idx].occupied && cache.entries[idx].key[..] == key {
+        cache.entries[idx].occupied = false;
+    }
+    if rc.connected {
+        var cmd: u8[>..] = [];
+        resp_cmd2("GET", key, cmd);
+        var rep: u8[>..] = [];
+        let st = redis_exec(rc, cmd[..], rep);
+        if st == 1 && rep.len > 0 {
+            out.clear();
+            out.append(rep[..]);
+            if ttl_ms_on_fill > 0 {
+                layered_cache_put_l1(cache, key, rep[..], ttl_ms_on_fill, now_ms);
+            }
+            cache.l2_hits += 1;
+            return CACHE_HIT_L2;
+        }
+    }
+    cache.misses += 1;
+    return CACHE_MISS;
+}
+
+// Invalidate a specific key across L1 + L2 Redis and optionally broadcast invalidation over Redis Pub/Sub.
+fn layered_cache_invalidate(cache: LayeredCache&, rc: RedisClient&, key: const u8[:],
+                            pub_channel: const u8[:] = "") -> bool {
+    if key.len == 0 || key.len > 127 { return false; }
+    let idx = l1_slot_index(key);
+    if cache.entries[idx].occupied && cache.entries[idx].key[..] == key {
+        cache.entries[idx].occupied = false;
+    }
+    cache.invalidations += 1;
+    if rc.connected {
+        var cmd: u8[>..] = [];
+        resp_cmd2("DEL", key, cmd);
+        var rep: u8[>..] = [];
+        let ok = redis_exec(rc, cmd[..], rep) >= 0;
+        if ok && pub_channel.len > 0 {
+            let _ = redis_publish(rc, pub_channel, key);
+        }
+        return ok;
+    }
+    return true;
+}
+
+// O(1) epoch bump instantly invalidates all stale L1 entries across the process (e.g. on KPolicy revocation).
+fn layered_cache_bump_epoch(cache: LayeredCache&) -> i64 {
+    cache.cache_epoch += 1;
+    cache.invalidations += 1;
+    return cache.cache_epoch;
+}

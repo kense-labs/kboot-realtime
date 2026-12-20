@@ -391,5 +391,43 @@ fn main() {
     let _ = fhub.close_client(-1);
     net::close(c_fh);
 
+    // Kense OS Tenant-Scoped WS Rooms & Instant Actor Revocation (STK-20 / M1)
+    var rkey_a: u8[>..] = [];
+    var rkey_b: u8[>..] = [];
+    assert(kboot_realtime::ws_tenant_room_key("orgA", "app", "models", rkey_a));
+    assert(kboot_realtime::ws_tenant_room_key("orgB", "app", "models", rkey_b));
+    assert(rkey_a[..] != rkey_b[..]);
+    let c_ta = net::connect_tcp("127.0.0.1", net::local_port(l), 1000);
+    let p_ta = net::accept(l, 1000);
+    let c_tb = net::connect_tcp("127.0.0.1", net::local_port(l), 1000);
+    let p_tb = net::accept(l, 1000);
+    let _ = fhub.subscribe_gen(rkey_a[..], "alice", p_ta);
+    let _ = fhub.subscribe_gen(rkey_b[..], "alice", p_tb);
+    // Revoking alice in orgA/app closes ONLY orgA/app, leaving orgB/app untouched!
+    assert(kboot_realtime::ws_hub_revoke_tenant_actor(fhub, "orgA", "app", "alice") == 1);
+    assert(fhub.room_count(rkey_a[..]) == 0 && fhub.room_count(rkey_b[..]) == 1);
+    assert(kboot_realtime::ws_hub_revoke_tenant_actor(fhub, "orgB", "app", "alice") == 1);
+    assert(fhub.room_count(rkey_b[..]) == 0);
+    net::close(c_ta); net::close(c_tb);
+
+    // LayeredCache L1 + Epoch-Fenced Invalidation (offline L2 unit test; live Redis tested in test-live-infra)
+    var lc = kboot_realtime::LayeredCache { .. };
+    var rc_off = kboot_realtime::RedisClient { .. };
+    assert(kboot_realtime::layered_cache_put(lc, rc_off, "k:orgA:pol", "allow", 60, 1000));
+    var cval: u8[>..] = [];
+    assert(kboot_realtime::layered_cache_get(lc, rc_off, "k:orgA:pol", 5000, 1500, cval) == kboot_realtime::CACHE_HIT_L1);
+    assert(cval[..] == "allow" && lc.l1_hits == 1);
+    // TTL expiration evicts L1 cleanly
+    assert(kboot_realtime::layered_cache_get(lc, rc_off, "k:orgA:pol", 5000, 62000, cval) == kboot_realtime::CACHE_MISS);
+    // Single-key invalidation
+    assert(kboot_realtime::layered_cache_put(lc, rc_off, "k:orgA:pol2", "v2", 60, 1000));
+    assert(kboot_realtime::layered_cache_invalidate(lc, rc_off, "k:orgA:pol2"));
+    assert(kboot_realtime::layered_cache_get(lc, rc_off, "k:orgA:pol2", 5000, 1100, cval) == kboot_realtime::CACHE_MISS);
+    // O(1) epoch bump instantly invalidates all stale L1 entries
+    assert(kboot_realtime::layered_cache_put(lc, rc_off, "k:orgA:p3", "v3", 60, 1000));
+    let ep2 = kboot_realtime::layered_cache_bump_epoch(lc);
+    assert(ep2 == 2);
+    assert(kboot_realtime::layered_cache_get(lc, rc_off, "k:orgA:p3", 5000, 1100, cval) == kboot_realtime::CACHE_MISS);
+
     print("kboot_realtime tests passed");
 }
