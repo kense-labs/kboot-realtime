@@ -445,5 +445,27 @@ fn main() {
     });
     assert(sf_loads == 1 && sf_hk == kboot_realtime::CACHE_HIT_L1 && cval[..] == "computed-v1");
 
+    // Idiomatic `using` / `dispose()` for RedisClient, AsyncRedisClient & WsTunnelGuard + AsyncLayeredCache
+    {
+        using var rc_sync = kboot_realtime::RedisClient { .. };
+        let _ = rc_sync.connected;
+        using var rc_u = kboot_realtime::AsyncRedisClient { .. };
+        var alc = kboot_realtime::AsyncLayeredCache { .. };
+        assert(kboot_realtime::layered_cache_put_async(alc, rc_u, "k:async:1", "val1", 60, 1000).join());
+        var aval: u8[>..] = [];
+        assert(kboot_realtime::layered_cache_get_async(alc, rc_u, "k:async:1", 5000, 1200, aval).join() == kboot_realtime::CACHE_HIT_L1);
+        assert(aval[..] == "val1" && alc.l1_hits == 1);
+        assert(kboot_realtime::layered_cache_invalidate_async(alc, rc_u, "k:async:1").join());
+        assert(kboot_realtime::layered_cache_get_async(alc, rc_u, "k:async:1", 5000, 1300, aval).join() == kboot_realtime::CACHE_MISS);
+    }
+    {
+        let c1 = net::connect_tcp("127.0.0.1", net::local_port(l), 1000);
+        let p1 = net::accept(l, 1000);
+        using var tun = kboot_realtime::ws_tunnel_guard_open(c1, p1);
+        assert(tun.stop_ptr != 0);
+        kboot_realtime::ws_tunnel_guard_revoke(tun);
+        assert(ffi::atomic_load_i64(tun.stop_ptr) == 1);
+    }
+
     print("kboot_realtime tests passed");
 }

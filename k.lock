@@ -1,7 +1,7 @@
 KLOCK	1
 project	kboot_realtime	.	0.5.0	a66d747b1d1e0cd7c4e28e0de1e1294fae31378e838af73a093143cfd20b2f1b
 path	kboot_ddd	../kboot-ddd	0.5.0		41ef912613abd9d3c892e352e48cf0e0fab65398c3fb1cdb5106e6e99270c72a	
-path	kboot_http	../kboot-http	0.5.0		5250f4957c042f4f8be0bb2656b0c510db046136ad0da7767b6c454c2681789c	
+path	kboot_http	../kboot-http	0.5.0		33af00b00ee111ed79b643683a14f998edba6997e9430051c81aa9af293089f8	
 path	kboot_config	../kboot-config	0.5.0		97005079d9d46532d31208ec2d4a6b9964776a759745ea2e9733ec16b6d0be83	
 path	kboot_validation	../kboot-validation	0.5.0		7748b3f78bf509a3fca17fc9033f4e64778355b9981c45182013e145cdf6f094	
 edge	0	1	run	
@@ -10,4 +10,4 @@ edge	2	1	run
 edge	2	3	run	
 edge	2	4	run	
 edge	4	1	run	
-checksum	4cef9f9d74032f73bea79506d831ca9cd68c043cbc1c562fd3aeb06f2348d7f5
+checksum	df9d2c79ddbf10bb18ef87a40ea6d023c5797e4e6300544899cbdb556d265654

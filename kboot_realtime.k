@@ -1426,7 +1426,6 @@ fn ws_tunnel_relay_frame(src_sock: i64, src_buf: u8[>..]&, dst_sock: i64,
     let op = ws_recv_frame_ex(src_sock, src_buf, expect_masked, pay);
     if stop_flag_ptr != 0 && ffi::atomic_load_i64(stop_flag_ptr) != 0 { return 0; }
     if op == 0 || op == WS_OP_CLOSE { return 0; }
-    if op < 0 { return -1; }
     var wire: u8[>..] = [];
     if mask_out {
         var mk: u8[4] = [0x37, 0xfa, 0x21, 0x3d];
@@ -1447,6 +1446,280 @@ fn ws_tunnel_relay_frame(src_sock: i64, src_buf: u8[>..]&, dst_sock: i64,
         ws_encode_frame(op, pay[..], wire);
     }
     if !net::write_all(dst_sock, wire[..]) { return -1; }
+    bytes_out += pay.len;
+    return 1;
+}
+
+// ---------------------------------------------------------------------------
+// Idiomatic K `using` / `dispose()` & Async-First Redis / LayeredCache / WS
+// ---------------------------------------------------------------------------
+
+// Enable `using var rc = redis_connect(...);` and `using var rc = await redis_connect_async(...);`
+fn dispose(rc: RedisClient&) {
+    redis_close(rc);
+}
+
+// Disposable bidirectional WebSocket tunnel guard (`using var tun = ws_tunnel_guard_open(...);`).
+// Sets atomic stop flag, closes both sockets, and frees heap flag on exit or async cancellation.
+struct WsTunnelGuard {
+    client_fd: i64 = -1,
+    upstream_fd: i64 = -1,
+    stop_ptr: u64 = 0,
+}
+
+fn ws_tunnel_guard_open(client_fd: i64, upstream_fd: i64) -> WsTunnelGuard {
+    let sp = ffi::alloc(8);
+    if sp != 0 { ffi::atomic_store_i64(sp, 0); }
+    return WsTunnelGuard { client_fd: client_fd, upstream_fd: upstream_fd, stop_ptr: sp };
+}
+
+fn ws_tunnel_guard_revoke(g: const WsTunnelGuard&) {
+    if g.stop_ptr != 0 { ffi::atomic_store_i64(g.stop_ptr, 1); }
+}
+
+fn dispose(g: WsTunnelGuard&) {
+    if g.stop_ptr != 0 {
+        ffi::atomic_store_i64(g.stop_ptr, 1);
+        ffi::free(g.stop_ptr);
+        g.stop_ptr = 0;
+    }
+    if g.client_fd > 0 { net::close(g.client_fd); g.client_fd = -1; }
+    if g.upstream_fd > 0 { net::close(g.upstream_fd); g.upstream_fd = -1; }
+}
+
+// Compact (<4KB poll frame) disposable async Redis client (`using var rc = await redis_connect_async(...);`).
+struct AsyncRedisClient {
+    sock: i64 = -1,
+    connected: bool = false,
+    rx_buf: u8[2048] = [0; 2048],
+    rx_len: i64 = 0,
+}
+
+fn async_redis_close(rc: AsyncRedisClient&) {
+    if rc.connected && rc.sock > 0 { net::close(rc.sock); }
+    rc.sock = -1;
+    rc.connected = false;
+    rc.rx_len = 0;
+}
+
+fn dispose(rc: AsyncRedisClient&) {
+    async_redis_close(rc);
+}
+
+// Cancellable non-blocking Redis RESP2 TCP connect & command execution.
+async fn redis_connect_async(host: const u8[:], port: i32, timeout_ms: i32) -> AsyncRedisClient {
+    let sock = await net::connect_tcp_async(host, port, timeout_ms);
+    if sock <= 0 { return AsyncRedisClient { .. }; }
+    return AsyncRedisClient { sock: sock, connected: true, .. };
+}
+
+async fn redis_exec_async(rc: AsyncRedisClient&, wire: const u8[:], out: u8[>..]&, timeout_ms: i32 = 3000) -> i32 {
+    if !rc.connected || rc.sock <= 0 { out.clear(); return -1; }
+    let w = await net::write_async(rc.sock, wire, timeout_ms);
+    if w != wire.len {
+        out.clear();
+        async_redis_close(rc);
+        return -1;
+    }
+    out.clear();
+    var buf: u8[>..] = [];
+    if rc.rx_len > 0 {
+        buf.append(rc.rx_buf[..rc.rx_len]);
+        rc.rx_len = 0;
+    }
+    loop {
+        var cons: i64 = 0;
+        out.clear();
+        let st = resp_parse_frame_depth(buf[..], 0, out, cons);
+        if st != -2 {
+            if cons > 0 && cons < buf.len {
+                let rem = buf.len - cons;
+                if rem <= 2048 {
+                    for i in rem { rc.rx_buf[i] = buf[cons + i]; }
+                    rc.rx_len = rem;
+                } else {
+                    async_redis_close(rc);
+                }
+            }
+            if st == -3 { return -1; }
+            if st < 0 { async_redis_close(rc); }
+            return st;
+        }
+        if buf.len > RESP_MAX_BULK_BYTES + 65536 {
+            out.clear();
+            async_redis_close(rc);
+            return -1;
+        }
+        let n = await net::read_async(rc.sock, buf, 65536, timeout_ms);
+        if n <= 0 {
+            out.clear();
+            async_redis_close(rc);
+            return -1;
+        }
+    }
+    return -1;
+}
+
+async fn redis_publish_async(rc: AsyncRedisClient&, channel: const u8[:], payload: const u8[:], timeout_ms: i32 = 3000) -> bool {
+    var cmd: u8[>..] = [];
+    resp_cmd3("PUBLISH", channel, payload, cmd);
+    var rep: u8[>..] = [];
+    return (await redis_exec_async(rc, cmd[..], rep, timeout_ms)) >= 0;
+}
+
+// Fixed-layout (`AK_FIXED`) L1+L2 AsyncLayeredCache — 100% borrowable across `await` points!
+struct AsyncL1Entry {
+    key: u8[128] = [0; 128],
+    key_len: i32 = 0,
+    val: u8[512] = [0; 512],
+    val_len: i32 = 0,
+    epoch: i64 = 0,
+    expires_at_ms: i64 = 0,
+    occupied: bool = false,
+}
+
+struct AsyncLayeredCache {
+    entries: AsyncL1Entry[64] = [AsyncL1Entry { .. }; 64],
+    cache_epoch: i64 = 1,
+    l1_hits: i64 = 0,
+    l2_hits: i64 = 0,
+    misses: i64 = 0,
+    invalidations: i64 = 0,
+}
+
+fn async_l1_put(cache: AsyncLayeredCache&, key: const u8[:], val: const u8[:], ttl_ms: i64, now_ms: i64) {
+    if key.len == 0 || key.len > 128 || val.len > 512 || ttl_ms <= 0 { return; }
+    let idx = l1_slot_index(key);
+    for i in key.len { cache.entries[idx].key[i] = key[i]; }
+    cache.entries[idx].key_len = key.len as! i32;
+    for i in val.len { cache.entries[idx].val[i] = val[i]; }
+    cache.entries[idx].val_len = val.len as! i32;
+    cache.entries[idx].epoch = cache.cache_epoch;
+    cache.entries[idx].expires_at_ms = now_ms + ttl_ms;
+    cache.entries[idx].occupied = true;
+}
+
+// Async L1+L2 LayeredCache operations (non-blocking Redis L2 + epoch-fenced fixed-layout L1).
+async fn layered_cache_put_async(cache: AsyncLayeredCache&, rc: AsyncRedisClient&, key: const u8[:],
+                                 val: const u8[:], ttl_sec: i64, now_ms: i64) -> bool {
+    if key.len == 0 || key.len > 128 || val.len > 512 || ttl_sec <= 0 { return false; }
+    if rc.connected {
+        var cmd: u8[>..] = [];
+        resp_cmd_set_px(key, val, ttl_sec * 1000, cmd);
+        var rep: u8[>..] = [];
+        if (await redis_exec_async(rc, cmd[..], rep, 3000)) < 0 { return false; }
+    }
+    async_l1_put(cache, key, val, ttl_sec * 1000, now_ms);
+    return true;
+}
+
+async fn layered_cache_get_async(cache: AsyncLayeredCache&, rc: AsyncRedisClient&, key: const u8[:],
+                                 ttl_ms_on_fill: i64, now_ms: i64, out: u8[>..]&) -> i32 {
+    if key.len == 0 || key.len > 128 { return CACHE_MISS; }
+    let idx = l1_slot_index(key);
+    if cache.entries[idx].occupied &&
+       cache.entries[idx].key[..cache.entries[idx].key_len] == key &&
+       cache.entries[idx].epoch == cache.cache_epoch &&
+       cache.entries[idx].expires_at_ms > now_ms {
+        out.clear();
+        out.append(cache.entries[idx].val[..cache.entries[idx].val_len]);
+        cache.l1_hits += 1;
+        return CACHE_HIT_L1;
+    }
+    if cache.entries[idx].occupied && cache.entries[idx].key[..cache.entries[idx].key_len] == key {
+        cache.entries[idx].occupied = false;
+    }
+    if rc.connected {
+        var cmd: u8[>..] = [];
+        resp_cmd2("GET", key, cmd);
+        var rep: u8[>..] = [];
+        let st = await redis_exec_async(rc, cmd[..], rep, 3000);
+        if st == 1 && rep.len > 0 {
+            if ttl_ms_on_fill > 0 {
+                async_l1_put(cache, key, rep[..], ttl_ms_on_fill, now_ms);
+            }
+            out.clear();
+            out.append(rep[..]);
+            cache.l2_hits += 1;
+            return CACHE_HIT_L2;
+        }
+    }
+    cache.misses += 1;
+    return CACHE_MISS;
+}
+
+async fn layered_cache_invalidate_async(cache: AsyncLayeredCache&, rc: AsyncRedisClient&, key: const u8[:],
+                                        pub_channel: const u8[:] = "") -> bool {
+    if key.len == 0 || key.len > 128 { return false; }
+    let idx = l1_slot_index(key);
+    if cache.entries[idx].occupied && cache.entries[idx].key[..cache.entries[idx].key_len] == key {
+        cache.entries[idx].occupied = false;
+    }
+    cache.invalidations += 1;
+    if rc.connected {
+        var cmd: u8[>..] = [];
+        resp_cmd2("DEL", key, cmd);
+        var rep: u8[>..] = [];
+        let ok = (await redis_exec_async(rc, cmd[..], rep, 3000)) >= 0;
+        if ok && pub_channel.len > 0 {
+            let _ = await redis_publish_async(rc, pub_channel, key, 3000);
+        }
+        return ok;
+    }
+    return true;
+}
+
+// Non-blocking cancellable WebSocket frame receiver & tunnel relay.
+async fn ws_recv_frame_async(sock: i64, buf: u8[>..]&, expect_masked: bool,
+                             payload_out: u8[>..]&, timeout_ms: i32 = 5000) -> u8 {
+    payload_out.clear();
+    loop {
+        var fin = false;
+        var masked = false;
+        var op: u8 = 0;
+        payload_out.clear();
+        let cons = ws_decode_frame_ex(buf[..], WS_MAX_FRAME_BYTES, fin, masked, op, payload_out);
+        if cons < 0 { return 0; }
+        if cons > 0 {
+            var rem: u8[>..] = [];
+            if cons < buf.len { rem.append(buf[cons..]); }
+            buf.clear(); buf.append(rem[..]);
+            if expect_masked && !masked { payload_out.clear(); return 0; }
+            return op;
+        }
+        if buf.len > WS_MAX_FRAME_BYTES + 16 { return 0; }
+        let n = await net::read_async(sock, buf, 8192, timeout_ms);
+        if n <= 0 { return 0; }
+    }
+    return 0;
+}
+
+async fn ws_tunnel_relay_frame_async(src_sock: i64, src_buf: u8[>..]&, dst_sock: i64,
+                                     expect_masked: bool, mask_out: bool,
+                                     stop_flag_ptr: u64, bytes_out: i64&, timeout_ms: i32 = 5000) -> i32 {
+    if stop_flag_ptr != 0 && ffi::atomic_load_i64(stop_flag_ptr) != 0 { return 0; }
+    var pay: u8[>..] = [];
+    let op = await ws_recv_frame_async(src_sock, src_buf, expect_masked, pay, timeout_ms);
+    if stop_flag_ptr != 0 && ffi::atomic_load_i64(stop_flag_ptr) != 0 { return 0; }
+    if op == 0 || op == WS_OP_CLOSE { return 0; }
+    var wire: u8[>..] = [];
+    if mask_out {
+        var mk: u8[4] = [0x37, 0xfa, 0x21, 0x3d];
+        let _ = random_bytes(mk[..]);
+        wire.push(0x80 | op);
+        if pay.len <= 125 {
+            wire.push((0x80 | (pay.len as! u8)));
+        } else if pay.len <= 65535 {
+            wire.push(0x80 | 126);
+            wire.push(((pay.len >> 8) & 0xff) as! u8);
+            wire.push((pay.len & 0xff) as! u8);
+        } else { return -1; }
+        wire.append(mk[..]);
+        for i in pay.len { wire.push(pay[i] ^ mk[i & 3]); }
+    } else {
+        ws_encode_frame(op, pay[..], wire);
+    }
+    if (await net::write_async(dst_sock, wire[..], timeout_ms)) != wire.len { return -1; }
     bytes_out += pay.len;
     return 1;
 }
