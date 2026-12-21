@@ -255,7 +255,7 @@ fn ws_upgrade_request(req: const kboot_http::RequestSync&, resp: kboot_http::Res
     return ws_upgrade_request_with_origin(req, resp, "");
 }
 
-fn ws_is_valid_utf8(s: const u8[:]) -> bool {
+checkfree fn ws_is_valid_utf8(s: const u8[:]) -> bool {
     var i: i64 = 0;
     while i < s.len {
         let b0 = s[i];
@@ -298,7 +298,7 @@ fn ws_send_text(sock: i64, text: const u8[:]) -> bool {
     return ws_write_locked(sock, frame[..]);
 }
 
-fn ws_is_valid_close_code(code: i32) -> bool {
+checkfree fn ws_is_valid_close_code(code: i32) -> bool {
     if code < 1000 || code >= 5000 { return false; }
     if code == 1004 || code == 1005 || code == 1006 || code == 1015 { return false; }
     if code >= 1016 && code < 3000 { return false; }
