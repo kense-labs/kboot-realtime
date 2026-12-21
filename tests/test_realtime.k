@@ -52,7 +52,7 @@ fn main() {
     defer net::close(l);
     let c = net::connect_tcp("127.0.0.1", net::local_port(l), 1000);
     let p = net::accept(l, 1000);
-    var resp = kboot_http::Response { .. };
+    var resp = kboot_http::ResponseSync { .. };
     assert(kboot_http::sse_begin(p, "", "*", resp));
     var cursor: i64 = 0;
     let sent = kboot_realtime::hub_flush_sse(hub, "ws:ws_1:agent-wake", cursor, p);
@@ -126,13 +126,13 @@ fn main() {
     net::close(p3);
     net::close(c3);
 
-    var bad_req = kboot_http::Request { method: "GET", sock: 999, .. };
+    var bad_req = kboot_http::RequestSync { method: "GET", sock: 999, .. };
     bad_req.headers.push(kboot_http::HeaderKV { name: "Upgrade", value: "websocket" });
     bad_req.headers.push(kboot_http::HeaderKV { name: "Connection", value: "Upgrade" });
     bad_req.headers.push(kboot_http::HeaderKV { name: "Sec-WebSocket-Version", value: "13" });
     bad_req.headers.push(kboot_http::HeaderKV { name: "Sec-WebSocket-Key", value: "dGhlIHNhbXBsZSBub25jZQ==" });
     bad_req.headers.push(kboot_http::HeaderKV { name: "Origin", value: "https://evil.example" });
-    var bad_resp = kboot_http::Response { .. };
+    var bad_resp = kboot_http::ResponseSync { .. };
     assert(!kboot_realtime::ws_upgrade_request_with_origin(bad_req, bad_resp, "https://app.kense.ai"));
 
     // Pass-2 regressions: non-minimal WS length, oversized -2, invalid Close frame code, WakeHub trim, WsHub conn_gen
@@ -283,12 +283,12 @@ fn main() {
     // Full WS upgrade handshake success + ws_send_text + ws_recv_frame + ws_hub_unsubscribe + presence_prune_expired + Redis disconnected error
     let c_up = net::connect_tcp("127.0.0.1", net::local_port(l), 1000);
     let p_up = net::accept(l, 1000);
-    var ok_req = kboot_http::Request { method: "GET", sock: p_up, .. };
+    var ok_req = kboot_http::RequestSync { method: "GET", sock: p_up, .. };
     ok_req.headers.push(kboot_http::HeaderKV { name: "Upgrade", value: "websocket" });
     ok_req.headers.push(kboot_http::HeaderKV { name: "Connection", value: "keep-alive, Upgrade" });
     ok_req.headers.push(kboot_http::HeaderKV { name: "Sec-WebSocket-Version", value: "13" });
     ok_req.headers.push(kboot_http::HeaderKV { name: "Sec-WebSocket-Key", value: "dGhlIHNhbXBsZSBub25jZQ==" });
-    var ok_resp = kboot_http::Response { .. };
+    var ok_resp = kboot_http::ResponseSync { .. };
     assert(kboot_realtime::ws_upgrade_request(ok_req, ok_resp));
     assert(kboot_realtime::ws_send_text(p_up, "hi-ws"));
     var c_frame: u8[10] = [0x81, 0x84, 0, 0, 0, 0, 'p', 'o', 'n', 'g'];
@@ -354,8 +354,8 @@ fn main() {
     net::close(p_ov); net::close(c_ov);
 
     // Pass-5 regressions: ws_upgrade rejects HTTP/1.0; WsHub fenced close prevents double-close and foreign FD-reuse kills
-    var r10 = kboot_http::Request { method: "GET", http_version: "HTTP/1.0", sock: 1, .. };
-    var rs10 = kboot_http::Response { .. };
+    var r10 = kboot_http::RequestSync { method: "GET", http_version: "HTTP/1.0", sock: 1, .. };
+    var rs10 = kboot_http::ResponseSync { .. };
     assert(!kboot_realtime::ws_upgrade_request_with_origin(r10, rs10, ""));
 
     var fhub = kboot_realtime::WsHub { .. };

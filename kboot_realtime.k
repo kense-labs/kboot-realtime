@@ -198,7 +198,35 @@ fn ws_encode_close(code: i32, out: u8[>..]&) {
 }
 
 // Perform live HTTP -> RFC 6455 WebSocket upgrade over `req.sock` with optional Origin allowlist (CSWSH defense).
+// Async-First primary overload (`kboot_http::Request` / `kboot_http::Response`)
 fn ws_upgrade_request_with_origin(req: const kboot_http::Request&, resp: kboot_http::Response&,
+                                  allowed_origin: const u8[:]) -> bool {
+    if req.sock <= 0 { return false; }
+    if !kboot_http::eq_fold(req.method[..req.method_len], "GET") { return false; }
+    if !kboot_http::eq_fold(trim(kboot_http::header(req, "Upgrade")), "websocket") { return false; }
+    if !header_has_token_ci(kboot_http::header(req, "Connection"), "upgrade") { return false; }
+    if trim(kboot_http::header(req, "Sec-WebSocket-Version")) != "13" { return false; }
+    if allowed_origin.len > 0 && !kboot_http::cors_allow_has_wildcard(allowed_origin) {
+        let orig = trim(kboot_http::header(req, "Origin"));
+        if orig.len == 0 || !kboot_http::cors_origin_allowed(orig, allowed_origin) { return false; }
+    }
+    let key = trim(kboot_http::header(req, "Sec-WebSocket-Key"));
+    if !is_valid_ws_key(key) { return false; }
+    var hs: u8[>..] = [];
+    ws_upgrade_response(key, hs);
+    if !net::write_all(req.sock, hs[..]) { return false; }
+    let _ = net::set_timeout(req.sock, 0, 5000);
+    resp.streamed = true;
+    resp.handled = true;
+    return true;
+}
+
+fn ws_upgrade_request(req: const kboot_http::Request&, resp: kboot_http::Response&) -> bool {
+    return ws_upgrade_request_with_origin(req, resp, "");
+}
+
+// Sync overload (`kboot_http::RequestSync` / `kboot_http::ResponseSync`)
+fn ws_upgrade_request_with_origin(req: const kboot_http::RequestSync&, resp: kboot_http::ResponseSync&,
                                   allowed_origin: const u8[:]) -> bool {
     if req.sock <= 0 { return false; }
     if req.http_version[..] != "HTTP/1.1" { return false; }
@@ -222,8 +250,8 @@ fn ws_upgrade_request_with_origin(req: const kboot_http::Request&, resp: kboot_h
     return true;
 }
 
-// Perform live HTTP -> RFC 6455 WebSocket upgrade over `req.sock`.
-fn ws_upgrade_request(req: const kboot_http::Request&, resp: kboot_http::Response&) -> bool {
+// Perform live HTTP -> RFC 6455 WebSocket upgrade over `req.sock` (sync overload).
+fn ws_upgrade_request(req: const kboot_http::RequestSync&, resp: kboot_http::ResponseSync&) -> bool {
     return ws_upgrade_request_with_origin(req, resp, "");
 }
 
